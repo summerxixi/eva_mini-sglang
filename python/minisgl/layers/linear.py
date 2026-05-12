@@ -27,9 +27,29 @@ class _LinearTPImpl(BaseOP):
         self.local_output_size = local_osize
         self.weight = torch.empty(local_osize, local_isize)
         self.bias = torch.empty(local_osize) if has_bias else None
+        self.weight_scale: torch.Tensor | None = None  # per-channel scale for INT8
+
+    def quantize_weight(self) -> None:
+        """Convert FP16 weight to INT8 (per-channel symmetric quantization)."""
+        with torch.no_grad():
+            scale = self.weight.abs().max(dim=1, keepdim=True).values / 127.0
+            scale = scale.clamp(min=1e-12)
+            weight_int8 = (self.weight / scale).round().to(torch.int8)
+            self.weight = weight_int8
+            self.weight_scale = scale
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(x, self.weight, self.bias)
+        return F.linear(x, _dequant_if_needed(self, x), self.bias)
+
+
+def _dequant_if_needed(layer: _LinearTPImpl, x: torch.Tensor) -> torch.Tensor:
+    """Helper: dequantize INT8 weight if quantized, else use raw weight."""
+    if layer.weight_scale is not None:
+        w = layer.weight.to(torch.float16, non_blocking=True) * layer.weight_scale
+        if x.dtype != torch.float16:
+            w = w.to(x.dtype, non_blocking=True)
+        return w
+    return layer.weight
 
 
 class LinearReplicated(_LinearTPImpl):
@@ -100,7 +120,7 @@ class LinearOProj(_LinearTPImpl):
         super().__init__(full_isize, full_osize, local_isize, local_osize, has_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = F.linear(x, self.weight, self.bias)
+        y = F.linear(x, _dequant_if_needed(self, x), self.bias)
         if self._tp_size > 1:
             y = self._comm.all_reduce(y)
         return y
@@ -121,7 +141,7 @@ class LinearRowParallel(_LinearTPImpl):
         super().__init__(input_size, output_size, local_input_size, local_output_size, has_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = F.linear(x, self.weight, self.bias)
+        y = F.linear(x, _dequant_if_needed(self, x), self.bias)
         if self._tp_size > 1:
             y = self._comm.all_reduce(y)
         return y

@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+"""
+模块说明（中文）：
+- 作用：解析命令行参数并构造 `ServerArgs`（继承自 `SchedulerConfig`），同时处理模型下载（ModelScope）和类型解析等启动时配置。
+- 谁调用：`launch.launch_server()` 在启动时调用 `parse_args()` 获取 `ServerArgs`，并将其传递给 `Scheduler`、`Engine`、以及 API Server。
+- 主要职责：解析 CLI、解析 dtype、设置分布式信息（tensor-parallel）、生成 ZMQ 地址等。
+"""
+
 import argparse
 import os
 from dataclasses import dataclass
@@ -192,6 +199,13 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
         default=ServerArgs.attention_backend,
         help="The attention backend to use. If two backends are specified,"
         " the first one is used for prefill and the second one for decode.",
+    )
+
+    parser.add_argument(
+        "--enable-int8",
+        action="store_true",
+        dest="enable_int8",
+        help="Enable INT8 weight quantization (per-channel symmetric).",
     )
 
     parser.add_argument(

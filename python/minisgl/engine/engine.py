@@ -1,5 +1,18 @@
 from __future__ import annotations
 
+"""
+模块说明（中文）：
+- 作用：封装模型加载、KV-cache 管理、CUDA 流与图运行（GraphRunner），对外提供 `forward_batch` 等接口供 `Scheduler` 调用以执行 GPU 推理。
+- 谁调用：`Scheduler` 在 `_forward()` 中创建 `ForwardInput` 后会调用 `Engine.forward_batch()`（或类似接口）来执行实际的模型前向计算。
+- 主要职责：
+    - 初始化模型权重与分布式/半精度环境
+    - 管理 KV cache、page table 与内存分配
+    - 提供图编译/运行（GraphRunner）以加速批次推理
+    - 返回 `ForwardOutput`（包含 GPU 上的下一个 tokens 及拷贝完成事件）
+- 数据流（简要）：
+    Scheduler -> Engine.forward_batch(batch, sample_args) -> GPU 执行 -> 返回 ForwardOutput
+"""
+
 from datetime import timedelta
 from typing import Any, Dict, NamedTuple, Tuple
 
@@ -8,7 +21,7 @@ from minisgl.attention import create_attention_backend
 from minisgl.core import Batch, Context, Req, set_global_ctx
 from minisgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
 from minisgl.kvcache import create_kvcache_pool
-from minisgl.layers import set_rope_device
+from minisgl.layers import BaseOP, set_rope_device
 from minisgl.models import create_model, load_weight
 from minisgl.moe import create_moe_backend
 from minisgl.utils import div_even, init_logger, is_sm90_supported, is_sm100_supported, torch_dtype
@@ -50,6 +63,10 @@ class Engine:
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self.model.load_state_dict(self._load_weight_state_dict(config))
+
+        # ======================= INT8 quantization ========================
+        if config.enable_int8:
+            self._apply_int8_quantization()
 
         # ======================= KV cache initialization ========================
         self.num_pages = self._determine_num_pages(init_free_memory, config)
@@ -166,6 +183,32 @@ class Engine:
         real_kv_size = num_pages * cache_per_page
         logger.info(f"Allocating {num_tokens} tokens for KV cache, K + V = {mem_GB(real_kv_size)}")
         return num_pages
+
+    def _apply_int8_quantization(self) -> None:
+        """Quantize all linear layer weights to INT8 in-place."""
+        from minisgl.layers.linear import _LinearTPImpl
+
+        count = 0
+        visited = set()
+
+        def _walk(module: object) -> None:
+            nonlocal count
+            if id(module) in visited:
+                return
+            visited.add(id(module))
+            for attr in module.__dict__.values():
+                if isinstance(attr, _LinearTPImpl):
+                    attr.quantize_weight()
+                    count += 1
+                elif isinstance(attr, BaseOP):
+                    _walk(attr)
+                elif isinstance(attr, (list, tuple)):
+                    for item in attr:
+                        if isinstance(item, BaseOP):
+                            _walk(item)
+
+        _walk(self.model)
+        logger.info_rank0(f"INT8量化完成, 已转换 {count} 个线性层")
 
     def _sync_get_memory(self) -> Tuple[int, int]:
         """Get the min and max free memory across TP ranks."""
