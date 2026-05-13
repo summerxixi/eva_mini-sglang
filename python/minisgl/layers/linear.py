@@ -28,6 +28,7 @@ class _LinearTPImpl(BaseOP):
         self.weight = torch.empty(local_osize, local_isize)
         self.bias = torch.empty(local_osize) if has_bias else None
         self.weight_scale: torch.Tensor | None = None  # per-channel scale for INT8
+        self._use_fused = True  # use fused dequant+GEMM kernel when possible
 
     def quantize_weight(self) -> None:
         """Convert FP16 weight to INT8 (per-channel symmetric quantization)."""
@@ -39,7 +40,15 @@ class _LinearTPImpl(BaseOP):
             self.weight_scale = scale
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(x, _dequant_if_needed(self, x), self.bias)
+        if self.weight_scale is not None:
+            if self._use_fused and x.shape[0] == 1:
+                # Fused dequant+GEMM (decode path): 省 HBM 带宽 + CUDA Graph 兼容
+                from minisgl.kernel.triton.w8a16_fused_gemm import w8a16_linear
+
+                return w8a16_linear(x, self.weight, self.weight_scale, self.bias)
+            # Dequant + cuBLAS GEMM (prefill path): cuBLAS 对大矩阵更优
+            return F.linear(x, _dequant_if_needed(self, x), self.bias)
+        return F.linear(x, self.weight, self.bias)
 
 
 def _dequant_if_needed(layer: _LinearTPImpl, x: torch.Tensor) -> torch.Tensor:

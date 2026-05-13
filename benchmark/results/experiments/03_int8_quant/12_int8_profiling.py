@@ -86,6 +86,15 @@ def forward_int8_dequant(x: torch.Tensor, w_int8: torch.Tensor,
     return F.linear(x, w_fp16, bias)
 
 
+def forward_fused(x: torch.Tensor, w_int8: torch.Tensor,
+                  scale: torch.Tensor,
+                  bias: Optional[torch.Tensor]) -> torch.Tensor:
+    """INT8 fused kernel: dequant + GEMM 融合 (单 kernel, 不写 HBM)"""
+    from minisgl.kernel.triton.w8a16_fused_gemm import w8a16_linear
+
+    return w8a16_linear(x, w_int8, scale, bias)
+
+
 # ── 微基准计时器 ──────────────────────────────────────────────
 
 def measure_path(path_name: str, fn, warmup: int,
@@ -143,9 +152,8 @@ def run_single_case(path: str, M: int, K: int, N: int,
 
     # 计时函数
     if use_fused:
-        # TODO: 集成 fused kernel 后替换
         def fn():
-            return forward_int8_dequant(x, w_int8, scale, bias)
+            return forward_fused(x, w_int8, scale, bias)
         path_name = "FUSED"
     elif use_int8:
         def fn():
