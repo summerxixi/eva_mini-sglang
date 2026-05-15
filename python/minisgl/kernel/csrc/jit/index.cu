@@ -9,7 +9,6 @@
 #include <tvm/ffi/container/tuple.h>
 
 #include <bit>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -29,9 +28,10 @@ struct MaskedKernelParams {
 };
 
 template <std::size_t kNumThreads, std::size_t kMaxOccupancy, bool kUsePDL,
-          std::size_t kElementSize, std::size_t kNumSplits, std::integral T>
+          std::size_t kElementSize, std::size_t kNumSplits, typename T>
 __global__ __launch_bounds__(kNumThreads, kMaxOccupancy) void //
     index_kernel(const __grid_constant__ IndexKernelParams params) {
+  static_assert(std::is_integral_v<T>, "T must be an integral type");
   using namespace device;
   constexpr auto kSize = kElementSize;
   constexpr auto kSizePerWarp = kSize / kNumSplits;
@@ -59,10 +59,11 @@ __global__ __launch_bounds__(kNumThreads, kMaxOccupancy) void //
 }
 
 template <std::size_t kNumThreads, std::size_t kMaxOccupancy, bool kUsePDL,
-          std::size_t kElementSize, std::size_t kNumSplits, std::integral T>
+          std::size_t kElementSize, std::size_t kNumSplits, typename T>
 __global__ __launch_bounds__(kNumThreads, kMaxOccupancy) void //
     masked_index_kernel(
         const __grid_constant__ MaskedKernelParams mask_params) {
+  static_assert(std::is_integral_v<T>, "T must be an integral type");
   using namespace device;
   constexpr auto kSize = kElementSize;
   constexpr auto kSizePerWarp = kSize / kNumSplits;

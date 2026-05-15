@@ -7,13 +7,11 @@
 
 #include <algorithm>
 #include <array>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
-#include <ranges>
-#include <source_location>
+#include MINISGL_SOURCE_LOCATION_HEADER
 #include <span>
 #include <sstream>
 #include <string>
@@ -22,9 +20,6 @@
 #include <utility>
 
 namespace host {
-
-namespace stdr = std::ranges;
-namespace stdv = std::views;
 
 namespace details {
 
@@ -38,21 +33,19 @@ inline constexpr auto kNullSize = static_cast<int64_t>(0);
 inline constexpr auto kNullDType = static_cast<DLDataTypeCode>(18u);
 inline constexpr auto kNullDevice = static_cast<DLDeviceType>(-1);
 
-template <typename T> struct dtype_trait {};
-
-template <std::integral T> struct dtype_trait<T> {
-  inline static constexpr auto value =
-      DLDataType{.code = std::is_signed_v<T> ? DLDataTypeCode::kDLInt
-                                             : DLDataTypeCode::kDLUInt,
-                 .bits = static_cast<std::uint8_t>(sizeof(T) * 8),
-                 .lanes = 1};
-};
-
-template <std::floating_point T> struct dtype_trait<T> {
-  inline static constexpr auto value =
-      DLDataType{.code = DLDataTypeCode::kDLFloat,
-                 .bits = static_cast<std::uint8_t>(sizeof(T) * 8),
-                 .lanes = 1};
+template <typename T> struct dtype_trait {
+  inline static constexpr auto value = []() {
+    if constexpr (std::is_integral_v<T>) {
+      return DLDataType{.code = std::is_signed_v<T> ? DLDataTypeCode::kDLInt
+                                                    : DLDataTypeCode::kDLUInt,
+                        .bits = static_cast<std::uint8_t>(sizeof(T) * 8),
+                        .lanes = 1};
+    } else if constexpr (std::is_floating_point_v<T>) {
+      return DLDataType{.code = DLDataTypeCode::kDLFloat,
+                        .bits = static_cast<std::uint8_t>(sizeof(T) * 8),
+                        .lanes = 1};
+    }
+  }();
 };
 
 template <DLDeviceType Code> struct device_trait {
@@ -94,7 +87,7 @@ inline constexpr auto kDeviceStringMap = [] {
           std::pair{DLDeviceType::kDLMAIA, "maia"},
           std::pair{DLDeviceType::kDLTrn, "trn"},
       };
-  constexpr auto max_type = stdr::max(map | stdv::keys);
+  constexpr auto max_type = static_cast<std::size_t>(DLDeviceType::kDLTrn);
   auto result = std::array<std::string_view, max_type + 1>{};
   for (const auto &[code, name] : map) {
     result[static_cast<std::size_t>(code)] = name;
@@ -125,7 +118,7 @@ inline auto &operator<<(std::ostream &os, PrintableDevice pd) {
 template <typename T>
 inline auto &operator<<(std::ostream &os, PrintAbleSpan<T> span) {
   os << "[";
-  for (const auto i : stdv::iota(std::size_t{0}, span.data.size())) {
+  for (std::size_t i = 0; i < span.data.size(); ++i) {
     if (i > 0) {
       os << ", ";
     }
@@ -237,8 +230,8 @@ public:
 
 private:
   auto m_check(DLDataType value) const -> bool {
-    return stdr::empty(m_options) ||
-           (stdr::find(m_options, value) != stdr::end(m_options));
+    return m_options.empty() ||
+           (std::find(m_options.begin(), m_options.end(), value) != m_options.end());
   }
 
   std::span<const DLDataType> m_options;
@@ -286,8 +279,8 @@ public:
 
 private:
   auto m_check(DLDevice value) const -> bool {
-    return stdr::empty(m_options) ||
-           (stdr::any_of(m_options, [value](const DLDevice &opt) {
+    return m_options.empty() ||
+           (std::any_of(m_options.begin(), m_options.end(), [value](const DLDevice &opt) {
              // device type must exactly match
              if (opt.device_type != value.device_type)
                return false;
@@ -362,7 +355,7 @@ private:
   using SizeRef = details::SizeRef;
   using DTypeRef = details::DTypeRef;
   using DeviceRef = details::DeviceRef;
-  using Loc_t = std::source_location;
+  using Loc_t = MINISGL_SOURCE_LOCATION;
 
 public:
   TensorMatcher(const TensorMatcher &) = delete;
@@ -456,11 +449,11 @@ private:
     const auto dim = static_cast<std::size_t>(view.dim());
     RuntimeCheck(dim == m_shape.size(), "Tensor dimension mismatch: expected ",
                  m_shape.size(), " but got ", dim);
-    for (const auto i : stdv::iota(std::size_t{0}, dim)) {
+    for (std::size_t i = 0; i < dim; ++i) {
       m_shape[i]->verify(view.size(i), "shape", i);
     }
     if (this->m_has_strides()) {
-      for (const auto i : stdv::iota(std::size_t{0}, dim)) {
+      for (std::size_t i = 0; i < dim; ++i) {
         if (view.size(i) != 1 || !m_strides[i]->has_value()) {
           // skip stride check for size 1 dimension
           m_strides[i]->verify(view.stride(i), "stride", i);

@@ -26,115 +26,115 @@ import triton.language as tl
 
 # ── W8A16 Fused GEMM (M>=1, 通用) ─────────────────────────────
 
-@triton.autotune(
-    configs=[
-        # decode 场景 (小 M): 减小 BLOCK_M, 增大 BLOCK_N
-        triton.Config({"BLOCK_M": 1, "BLOCK_N": 64,  "BLOCK_K": 64,  "GROUP_M": 1}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_M": 1, "BLOCK_N": 128, "BLOCK_K": 64,  "GROUP_M": 1}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_M": 1, "BLOCK_N": 256, "BLOCK_K": 64,  "GROUP_M": 1}, num_stages=4, num_warps=4),
-        # prefill 场景 (大 M): 增大 BLOCK_M
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 64,  "BLOCK_K": 64,  "GROUP_M": 8}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 128, "BLOCK_K": 64,  "GROUP_M": 8}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64,  "BLOCK_K": 64,  "GROUP_M": 8}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64,  "GROUP_M": 8}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=3, num_warps=8),
-    ],
-    key=["M", "N", "K"],
-)
-@triton.jit
-def w8a16_gemm_kernel(
-    # 指针
-    x_ptr, w_int8_ptr, scale_ptr, y_ptr,
-    # 步长
-    stride_x_m, stride_x_k,
-    stride_w_n, stride_w_k,
-    stride_y_m, stride_y_n,
-    # 形状
-    M, N, K,
-    # 元参数 (由 autotune 填充)
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    GROUP_M: tl.constexpr,
-):
-    """W8A16 fused dequant + GEMM kernel.
+# 支持两种计算精度的 kernel: fp16 和 bf16
+TL_DTYPE_MAP = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16}
 
-    每个 program 计算输出的一块 [BLOCK_M, BLOCK_N]。
-    K 维按 BLOCK_K 分块循环。
-    """
-    pid = tl.program_id(axis=0)
-    num_pid_m = tl.cdiv(M, BLOCK_M)
-    num_pid_n = tl.cdiv(N, BLOCK_N)
-    num_pid_in_group = GROUP_M * num_pid_n
-    group_id = pid // num_pid_in_group
-    first_pid_m = group_id * GROUP_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
 
-    # ── 初始化指针偏移 ──
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
+def _choose_configs(input_dtype: torch.dtype):
+    """根据输入精度选择合适的 autotune 配置 (bf16 需要更多 stages/warps 补偿带宽)。"""
+    extra_stages = 1 if input_dtype == torch.bfloat16 else 0
+    return [
+        triton.Config({"BLOCK_M": 1, "BLOCK_N": 64,  "BLOCK_K": 64,  "GROUP_M": 1}, num_stages=4 + extra_stages, num_warps=4),
+        triton.Config({"BLOCK_M": 1, "BLOCK_N": 128, "BLOCK_K": 64,  "GROUP_M": 1}, num_stages=4 + extra_stages, num_warps=4),
+        triton.Config({"BLOCK_M": 1, "BLOCK_N": 256, "BLOCK_K": 64,  "GROUP_M": 1}, num_stages=4 + extra_stages, num_warps=4),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 64,  "BLOCK_K": 64,  "GROUP_M": 8}, num_stages=4 + extra_stages, num_warps=4),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 128, "BLOCK_K": 64,  "GROUP_M": 8}, num_stages=4 + extra_stages, num_warps=4),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64,  "BLOCK_K": 64,  "GROUP_M": 8}, num_stages=4 + extra_stages, num_warps=4),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 64,  "GROUP_M": 8}, num_stages=4 + extra_stages, num_warps=4),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=3 + extra_stages, num_warps=8),
+    ]
 
-    # x: [M, K], 步长 stride_x_m (行), stride_x_k (列)
-    # w: [N, K], 步长 stride_w_n (行), stride_w_k (列)
-    x_ptrs = x_ptr + offs_m[:, None] * stride_x_m + offs_k[None, :] * stride_x_k
-    w_ptrs = w_int8_ptr + offs_n[:, None] * stride_w_n + offs_k[None, :] * stride_w_k
 
-    # 累加器 (FP32 精度)
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+def w8a16_gemm_kernel(input_dtype: torch.dtype):
+    """返回一个装饰过的 kernel, 根据 input_dtype 选择 fp16 或 bf16 编译路径。"""
+    TL_DTYPE = TL_DTYPE_MAP[input_dtype]
 
-    # ── K 维 tile 循环 ──
-    for k in range(0, K, BLOCK_K):
-        # 边界掩码 (防止越界)
-        k_mask = offs_k[None, :] < K - k
+    @triton.autotune(
+        configs=_choose_configs(input_dtype),
+        key=["M", "N", "K"],
+    )
+    @triton.jit
+    def _kernel(
+        x_ptr, w_int8_ptr, scale_ptr, y_ptr,
+        stride_x_m, stride_x_k,
+        stride_w_n, stride_w_k,
+        stride_y_m, stride_y_n,
+        M, N, K,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        """W8A16 fused dequant + GEMM kernel (支持 fp16 / bf16)."""
+        pid = tl.program_id(axis=0)
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        x_ptrs = x_ptr + offs_m[:, None] * stride_x_m + offs_k[None, :] * stride_x_k
+        w_ptrs = w_int8_ptr + offs_n[:, None] * stride_w_n + offs_k[None, :] * stride_w_k
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        for k in range(0, K, BLOCK_K):
+            k_mask = offs_k[None, :] < K - k
+            m_mask = offs_m[:, None] < M
+
+            w_int8 = tl.load(w_ptrs, mask=k_mask, other=0)
+            s = tl.load(scale_ptr + offs_n).to(TL_DTYPE)  # scale → 与 x 同精度
+            w_deq = w_int8.to(TL_DTYPE) * s[:, None]
+
+            x_tile = tl.load(x_ptrs, mask=m_mask & k_mask, other=0)
+
+            acc = tl.dot(x_tile, w_deq.T) + acc
+
+            x_ptrs += BLOCK_K * stride_x_k
+            w_ptrs += BLOCK_K * stride_w_k
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        y_ptrs = y_ptr + offs_m[:, None] * stride_y_m + offs_n[None, :] * stride_y_n
         m_mask = offs_m[:, None] < M
+        n_mask = offs_n[None, :] < N
+        tl.store(y_ptrs, acc.to(TL_DTYPE), mask=m_mask & n_mask)
 
-        # 1. 加载 INT8 权重 tile [BLOCK_N, BLOCK_K]
-        w_int8 = tl.load(w_ptrs, mask=k_mask, other=0)
-
-        # 2. 反量化: INT8 → FP16 × scale (在寄存器完成!)
-        #    scale 是 per-channel: [N, 1], 对 N 维广播
-        s = tl.load(scale_ptr + offs_n)            # [BLOCK_N]
-        w_fp16 = w_int8.to(tl.float16) * s[:, None]  # [BLOCK_N, BLOCK_K]
-
-        # 3. 加载 FP16 激活 tile [BLOCK_M, BLOCK_K]
-        x_fp16 = tl.load(x_ptrs, mask=m_mask & k_mask, other=0)
-
-        # 4. GEMM 累加: x @ w^T 相当于 x @ w^T
-        #    x: [BLOCK_M, BLOCK_K], w: [BLOCK_N, BLOCK_K]
-        #    tl.dot(x, w.T) → [BLOCK_M, BLOCK_N]
-        acc = tl.dot(x_fp16, w_fp16.T) + acc
-
-        # 推进指针
-        x_ptrs += BLOCK_K * stride_x_k
-        w_ptrs += BLOCK_K * stride_w_k
-
-    # ── 写回 HBM ──
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    y_ptrs = y_ptr + offs_m[:, None] * stride_y_m + offs_n[None, :] * stride_y_n
-    m_mask = offs_m[:, None] < M
-    n_mask = offs_n[None, :] < N
-    tl.store(y_ptrs, acc.to(tl.float16), mask=m_mask & n_mask)
+    return _kernel
 
 
 # ── Python 入口 ───────────────────────────────────────────────
+
+# 缓存不同 dtype 对应的 kernel (懒编译)
+_KERNEL_CACHE: dict = {}
+
+
+def _get_kernel(input_dtype: torch.dtype):
+    if input_dtype not in _KERNEL_CACHE:
+        _KERNEL_CACHE[input_dtype] = w8a16_gemm_kernel(input_dtype)
+    return _KERNEL_CACHE[input_dtype]
+
 
 def w8a16_gemm(x: torch.Tensor, w_int8: torch.Tensor,
                scale: torch.Tensor) -> torch.Tensor:
     """W8A16 fused dequant + GEMM.
 
     Args:
-        x:      [M, K] FP16 激活
+        x:      [M, K] FP16/BF16 激活
         w_int8: [N, K] INT8 权重 (per-channel 对称量化)
         scale:  [N, 1] FP16 per-channel 缩放因子
 
     Returns:
-        y:      [M, N] FP16 输出
+        y:      [M, N] 输出, dtype 与 x 一致
     """
-    assert x.dtype == torch.float16, f"x must be fp16, got {x.dtype}"
+    assert x.dtype in (torch.float16, torch.bfloat16), f"x must be fp16 or bf16, got {x.dtype}"
     assert w_int8.dtype == torch.int8, f"w_int8 must be int8, got {w_int8.dtype}"
     assert scale.dtype == torch.float16, f"scale must be fp16, got {scale.dtype}"
     assert x.is_cuda and w_int8.is_cuda and scale.is_cuda, "All tensors must be on CUDA"
@@ -148,16 +148,17 @@ def w8a16_gemm(x: torch.Tensor, w_int8: torch.Tensor,
     if scale.dim() == 2 and scale.shape[1] == 1:
         scale = scale.squeeze(1)
 
-    y = torch.empty(M, N, dtype=torch.float16, device=x.device)
+    y = torch.empty(M, N, dtype=x.dtype, device=x.device)
+    kernel = _get_kernel(x.dtype)
 
     def grid(META):
         return (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),)
 
-    w8a16_gemm_kernel[grid](
+    kernel[grid](
         x, w_int8, scale, y,
-        x.stride(0), x.stride(1),        # stride_x_m, stride_x_k
-        w_int8.stride(0), w_int8.stride(1),  # stride_w_n, stride_w_k
-        y.stride(0), y.stride(1),        # stride_y_m, stride_y_n
+        x.stride(0), x.stride(1),
+        w_int8.stride(0), w_int8.stride(1),
+        y.stride(0), y.stride(1),
         M, N, K,
     )
 

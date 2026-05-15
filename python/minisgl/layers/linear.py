@@ -34,7 +34,7 @@ class _LinearTPImpl(BaseOP):
         """Convert FP16 weight to INT8 (per-channel symmetric quantization)."""
         with torch.no_grad():
             scale = self.weight.abs().max(dim=1, keepdim=True).values / 127.0
-            scale = scale.clamp(min=1e-12)
+            scale = scale.clamp(min=1e-12).to(torch.float16)
             weight_int8 = (self.weight / scale).round().to(torch.int8)
             self.weight = weight_int8
             self.weight_scale = scale

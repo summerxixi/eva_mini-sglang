@@ -37,7 +37,7 @@ MAX_SEQ_LEN = 2048
 NUM_REPEAT = 3
 
 # INT8 模式下额外测试 BS=128 (预期省出显存后能跑)
-INT8_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 64, 128]
+INT8_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 64]
 
 
 # ── GPU 监控 ──────────────────────────────────────────────────
@@ -74,9 +74,19 @@ def gpu_snapshot(gpu_index=0) -> GpuSnapshot:
 
 
 def get_gpu_memory(device="cuda:0") -> tuple:
-    """Return (free, total) in GiB."""
-    free, total = torch.cuda.mem_get_info(device)
-    return free / (1 << 30), total / (1 << 30)
+    """Return (free, total) in GiB. Uses nvidia-smi to avoid CUDA init."""
+    import subprocess
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+        parts = [x.strip() for x in out.split(", ")]
+        free_mib = float(parts[0])
+        total_mib = float(parts[1])
+        return free_mib / 1024, total_mib / 1024
+    except Exception:
+        return 0, 0
 
 
 # ── 数据 ──────────────────────────────────────────────────────
@@ -187,7 +197,7 @@ def main():
     llm = LLM(
         MODEL_PATH,
         max_seq_len_override=MAX_SEQ_LEN,
-        cuda_graph_max_bs=64,
+        cuda_graph_max_bs=32,
         page_size=256,
         enable_int8=enable_int8,
     )

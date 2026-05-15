@@ -5,7 +5,6 @@
 
 #include <tvm/ffi/container/tensor.h>
 
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -23,9 +22,10 @@ struct StoreKernelParams {
 };
 
 template <std::size_t kNumThreads, std::size_t kMaxOccupancy, bool kUsePDL,
-          std::size_t kElementSize, std::integral T>
+          std::size_t kElementSize, typename T>
 __global__ __launch_bounds__(kNumThreads, kMaxOccupancy) void //
     store_kv_cache(const __grid_constant__ StoreKernelParams params) {
+  static_assert(std::is_integral_v<T>, "T must be an integral type");
   using namespace device;
 
   constexpr auto kWarpPerBlock =
