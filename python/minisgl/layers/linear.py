@@ -41,12 +41,12 @@ class _LinearTPImpl(BaseOP):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.weight_scale is not None:
-            if self._use_fused and x.shape[0] == 1:
-                # Fused dequant+GEMM (decode path): 省 HBM 带宽 + CUDA Graph 兼容
+            if self._use_fused:
+                # Fused dequant+GEMM: 适用于 decode(M=1) 和 prefill(M>1)
+                # 寄存器内 dequant，不写 HBM，CUDA Graph 兼容
                 from minisgl.kernel.triton.w8a16_fused_gemm import w8a16_linear
 
                 return w8a16_linear(x, self.weight, self.weight_scale, self.bias)
-            # Dequant + cuBLAS GEMM (prefill path): cuBLAS 对大矩阵更优
             return F.linear(x, _dequant_if_needed(self, x), self.bias)
         return F.linear(x, self.weight, self.bias)
 
