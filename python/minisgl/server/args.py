@@ -209,6 +209,13 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--offload-lm-head",
+        action="store_true",
+        dest="offload_lm_head",
+        help="Offload lm_head projection + sampling to CPU. Frees ~1GB GPU memory.",
+    )
+
+    parser.add_argument(
         "--kv-swap-cpu-pages",
         type=int,
         default=ServerArgs.kv_swap_cpu_pages,

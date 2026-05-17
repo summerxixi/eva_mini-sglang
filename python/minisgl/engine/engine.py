@@ -17,6 +17,7 @@ from datetime import timedelta
 from typing import Any, Dict, NamedTuple, Tuple
 
 import torch
+import torch.nn.functional as F
 from minisgl.attention import create_attention_backend
 from minisgl.core import Batch, Context, Req, set_global_ctx
 from minisgl.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
@@ -67,6 +68,12 @@ class Engine:
         # ======================= INT8 quantization ========================
         if config.enable_int8:
             self._apply_int8_quantization()
+
+        # ======================= lm_head offload to CPU ========================
+        self.cpu_lm_head_weight: torch.Tensor | None = None
+        self.cpu_lm_head_bias: torch.Tensor | None = None
+        if config.offload_lm_head:
+            self._offload_lm_head()
 
         # ======================= KV cache initialization ========================
         self.num_pages = self._determine_num_pages(init_free_memory, config)
@@ -142,7 +149,19 @@ class Engine:
             max_seq_len=aligned_max_seq_len,
             vocab_size=config.model_config.vocab_size,
             dummy_req=self.dummy_req,
+            hidden_size=config.model_config.hidden_size,
+            capture_hidden=config.offload_lm_head,
         )
+
+        # CPU pinned buffer for lm_head offload hidden states
+        self._cpu_hidden_buf: torch.Tensor | None = None
+        if config.offload_lm_head:
+            self._cpu_hidden_buf = torch.empty(
+                config.max_running_req + 1,
+                config.model_config.hidden_size,
+                dtype=self.dtype,
+                pin_memory=True,
+            )
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
         if config.tp_info.size == 1 or config.use_pynccl:
@@ -228,6 +247,25 @@ class Engine:
         _walk(self.model)
         logger.info_rank0(f"INT8量化完成, 已转换 {count} 个线性层")
 
+    def _offload_lm_head(self) -> None:
+        """Move lm_head weights to CPU and free GPU memory."""
+        lm_head = self.model.lm_head
+        # If weights are tied with embedding, we need a separate CPU copy
+        if lm_head.tied_embedding is not None:
+            self.cpu_lm_head_weight = lm_head.tied_embedding.weight.data.cpu().clone()
+            self.cpu_lm_head_bias = lm_head.bias.data.cpu().clone() if lm_head.bias is not None else None
+        else:
+            self.cpu_lm_head_weight = lm_head.weight.data.cpu()
+            self.cpu_lm_head_bias = lm_head.bias.data.cpu() if lm_head.bias is not None else None
+            # Free GPU memory occupied by lm_head weights
+            lm_head.weight = torch.empty(0, device=self.device)
+            if lm_head.bias is not None:
+                lm_head.bias = None
+        logger.info_rank0(
+            f"lm_head offloaded to CPU: weight {list(self.cpu_lm_head_weight.shape)}, "
+            f"dtype={self.cpu_lm_head_weight.dtype}"
+        )
+
     def _sync_get_memory(self) -> Tuple[int, int]:
         """Get the min and max free memory across TP ranks."""
         torch.cuda.synchronize(self.device)
@@ -253,14 +291,39 @@ class Engine:
         assert torch.cuda.current_stream() == self.stream
         with self.ctx.forward_batch(batch):
             if self.graph_runner.can_use_cuda_graph(batch):
-                logits = self.graph_runner.replay(batch)
+                output = self.graph_runner.replay(batch)  # hidden or logits
+            elif self.cpu_lm_head_weight is not None:
+                output = self.model.forward_hidden()
             else:
-                logits = self.model.forward()
+                output = self.model.forward()
 
         for req in batch.reqs:
             req.complete_one()
 
-        next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
+        if self.cpu_lm_head_weight is not None:
+            # Offloaded path: CPU lm_head + sampling
+            bs = batch.size
+            # For prefill, select last hidden state per request
+            if batch.is_prefill:
+                indices = batch.attn_metadata.get_last_indices(bs)
+                hidden_for_lm = output[indices].contiguous()
+            else:
+                hidden_for_lm = output[:bs]
+            # Async D2H copy of hidden states to CPU pinned buffer
+            self._cpu_hidden_buf[:bs].copy_(hidden_for_lm, non_blocking=True)
+            # Sync stream before CPU access
+            self.stream.synchronize()
+            # CPU lm_head projection (use fp32 for CPU matmul stability)
+            cpu_logits = F.linear(
+                self._cpu_hidden_buf[:bs].float(),
+                self.cpu_lm_head_weight.float(),
+                self.cpu_lm_head_bias.float() if self.cpu_lm_head_bias is not None else None,
+            )
+            next_tokens = self.sampler.sample_cpu(cpu_logits, args)
+        else:
+            next_tokens = self.sampler.sample(output[: batch.size], args)
+
+        next_tokens_gpu = next_tokens.to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)

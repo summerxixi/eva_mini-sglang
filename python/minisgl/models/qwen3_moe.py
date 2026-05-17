@@ -79,5 +79,8 @@ class Qwen3MoeForCausalLM(BaseLLMModel):
         logits = self.lm_head.forward(output)
         return logits
 
+    def forward_hidden(self) -> torch.Tensor:
+        return self.model.forward(get_global_ctx().batch.input_ids)
+
 
 __all__ = ["Qwen3MoeForCausalLM"]

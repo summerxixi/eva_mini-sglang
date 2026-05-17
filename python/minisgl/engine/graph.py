@@ -22,15 +22,19 @@ class GraphCaptureBuffer:
     input_ids: torch.Tensor
     out_loc: torch.Tensor
     positions: torch.Tensor
-    logits: torch.Tensor
+    output: torch.Tensor  # logits or hidden states (depending on capture_hidden)
 
     @classmethod
-    def init(cls, bs: int, vocab_size: int, device: torch.device) -> GraphCaptureBuffer:
+    def init(
+        cls, bs: int, vocab_size: int, hidden_size: int, device: torch.device,
+        *, capture_hidden: bool = False,
+    ) -> GraphCaptureBuffer:
+        out_dim = hidden_size if capture_hidden else vocab_size
         return GraphCaptureBuffer(
             input_ids=torch.zeros(bs, dtype=torch.int32, device=device),
             out_loc=torch.zeros(bs, dtype=torch.int32, device=device),
             positions=torch.zeros(bs, dtype=torch.int32, device=device),
-            logits=torch.empty(bs, vocab_size, dtype=torch.float32, device=device),
+            output=torch.empty(bs, out_dim, dtype=torch.float32, device=device),
         )
 
     def set_batch(self, batch: Batch) -> None:
@@ -88,6 +92,8 @@ class GraphRunner:
         max_seq_len: int,
         vocab_size: int,
         dummy_req: Req,
+        hidden_size: int = 0,
+        capture_hidden: bool = False,
     ) -> None:
         cuda_graph_bs = _determine_cuda_graph_bs(
             cuda_graph_bs=cuda_graph_bs,
@@ -100,9 +106,12 @@ class GraphRunner:
         self.dummy_req = dummy_req
         self.stream = stream
         self.device = device
-        self._capture_graphs(max_seq_len, vocab_size, model)
+        self.capture_hidden = capture_hidden
+        self._capture_graphs(max_seq_len, vocab_size, hidden_size, model)
 
-    def _capture_graphs(self, max_seq_len: int, vocab_size: int, model: BaseLLMModel):
+    def _capture_graphs(
+        self, max_seq_len: int, vocab_size: int, hidden_size: int, model: BaseLLMModel
+    ):
         self.graph_map: Dict[int, torch.cuda.CUDAGraph] = {}
         if self.max_graph_bs == 0:
             return logger.info_rank0("CUDA graph is disabled.")
@@ -117,7 +126,10 @@ class GraphRunner:
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory before capturing CUDA graphs: {mem_GB(free_memory)}")
 
-        self.buffer = GraphCaptureBuffer.init(self.max_graph_bs, vocab_size, self.device)
+        self.buffer = GraphCaptureBuffer.init(
+            self.max_graph_bs, vocab_size, hidden_size, self.device,
+            capture_hidden=self.capture_hidden,
+        )
 
         pbar = tqdm(
             sorted(self.graph_bs_list, reverse=True),
@@ -136,9 +148,12 @@ class GraphRunner:
             self.attn_backend.prepare_for_capture(batch)
             self.buffer.set_batch(batch)
             with get_global_ctx().forward_batch(batch):
-                self.buffer.logits[:bs] = model.forward()
+                _forward_fn = (
+                    model.forward_hidden if self.capture_hidden else model.forward
+                )
+                self.buffer.output[:bs] = _forward_fn()
                 with torch.cuda.graph(graph, pool=pool, stream=self.stream):
-                    self.buffer.logits[:bs] = model.forward()
+                    self.buffer.output[:bs] = _forward_fn()
             if pool is None:
                 pool = graph.pool()  # reuse cuda graph handle to reduce memory
             self.graph_map[bs] = graph
@@ -155,7 +170,7 @@ class GraphRunner:
         g = self.graph_map[batch.padded_size]
         self.attn_backend.prepare_for_replay(batch)
         g.replay()
-        return self.buffer.logits[: batch.size]
+        return self.buffer.output[: batch.size]
 
     def pad_batch(self, batch: Batch) -> None:
         padded_size = (  # choose the first available batch size

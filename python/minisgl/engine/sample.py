@@ -73,3 +73,13 @@ class Sampler:
             if args.temperatures is None:  # greedy sampling
                 return torch.argmax(logits, dim=-1)
             return sample_impl(logits.float(), args.temperatures, args.top_k, args.top_p)
+
+    def sample_cpu(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
+        """CPU sampling fallback (used when lm_head is offloaded to CPU)."""
+        assert logits.is_cpu, "sample_cpu expects CPU tensor"
+        if args.temperatures is None:  # greedy
+            return torch.argmax(logits, dim=-1)
+        # Non-greedy: softmax + multinomial on CPU
+        from torch.nn.functional import softmax
+        probs = softmax(logits.float() / args.temperatures.unsqueeze(1).to(logits.device), dim=-1)
+        return torch.multinomial(probs, num_samples=1).squeeze(-1)
