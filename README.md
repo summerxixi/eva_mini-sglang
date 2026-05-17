@@ -10,6 +10,8 @@ A **lightweight yet high-performance** inference framework for Large Language Mo
 
 Mini-SGLang is a compact implementation of [SGLang](https://github.com/sgl-project/sglang), designed to demystify the complexities of modern LLM serving systems. With a compact codebase of **~5,000 lines of Python**, it serves as both a capable inference engine and a transparent reference for researchers and developers.
 
+> **🚀 eva_mini-sglang**: This is a fork with custom modifications for memory optimization — see [Modifications](#-modifications) below.
+
 ## ✨ Key Features
 
 - **High Performance**: Achieves state-of-the-art throughput and latency with advanced optimizations.
@@ -21,6 +23,67 @@ Mini-SGLang is a compact implementation of [SGLang](https://github.com/sgl-proje
   - **Tensor Parallelism**: Scales inference across multiple GPUs.
   - **Optimized Kernels**: Integrates **FlashAttention** and **FlashInfer** for maximum efficiency.
   - ...
+
+## 🔧 Modifications
+
+This fork extends Mini-SGLang with three major memory optimization features:
+
+### 1. INT8 Weight Quantization (W8A16)
+
+Per-channel symmetric INT8 quantization for all linear layers. Weights are quantized to INT8 while activations remain FP16/BF16, reducing GPU memory usage by ~50% for weight storage with minimal accuracy loss.
+
+```
+python -m minisgl --model "Qwen/Qwen3-0.6B" --enable-int8
+```
+
+### 2. KV Cache CPU Swap & Request Preemption
+
+When GPU memory is exhausted, the scheduler can **preempt** a running decode request: its KV cache pages are evicted to a CPU swap buffer (D2H), freeing GPU pages for new requests. Once GPU space is available, the preempted request is **resumed** by restoring its pages from CPU swap (H2D). This allows the system to handle bursty request patterns beyond the GPU's KV cache capacity.
+
+Key design:
+- **CpuSwapManager**: Ring-buffer backed CPU buffer with FIFO eviction and `pin_count` protection to prevent in-flight pages from being overwritten.
+- **Preemption callback**: CacheManager calls `swap_out_cb()` when `prefix_cache.evict()` is insufficient, triggering victim selection → swap-out → resume in the Scheduler.
+- **Transparent restore**: `ensure_pages_on_gpu()` automatically detects swapped pages in the page table and restores them before the forward pass.
+
+```
+python -m minisgl --model "Qwen/Qwen3-0.6B" --kv-swap-cpu-pages 8192
+```
+
+### 3. LM Head Offload to CPU
+
+Offload the `lm_head` projection weights and sampling computation from GPU to CPU, freeing ~1GB of GPU memory for models with large vocabularies (e.g., 128K). Hidden states are transferred asynchronously via pinned memory, and the lm_head + sampling run on CPU with FP32 precision.
+
+```
+python -m minisgl --model "Qwen/Qwen3-0.6B" --offload-lm-head
+```
+
+All three features can be combined:
+
+```bash
+python -m minisgl --model "Qwen/Qwen3-0.6B" \
+    --enable-int8 \
+    --offload-lm-head \
+    --kv-swap-cpu-pages 16384
+```
+
+### Architecture Overview
+
+```
+┌──────────────────────────────────────────────┐
+│  Scheduler                                    │
+│  Prefill ↔ Decode (mutually exclusive)        │
+│       │                                       │
+│       ▼                                       │
+│  CacheManager                                 │
+│  ├─ prefix_cache.evict()  →  cpu_swap.evict() │
+│  └─ swap_out_cb()         →  抢占 decode 请求 │
+│       │                                       │
+│       ▼                                       │
+│  CpuSwapManager (CPU ring buffer)             │
+│  evict() = GPU _kv_buffer → CPU buffer  (D2H) │
+│  restore() = CPU buffer → GPU _kv_buffer (H2D)│
+└──────────────────────────────────────────────┘
+```
 
 ## 🚀 Quick Start
 
@@ -43,9 +106,7 @@ source .venv/bin/activate
 Install Mini-SGLang directly from the source:
 
 ```bash
-git clone https://github.com/sgl-project/mini-sglang.git
-cd mini-sglang && uv venv --python=3.12 && source .venv/bin/activate
-uv pip install -e .
+git clone https://github.com/summerxixi/eva_mini-sglang.git
 ```
 
 <details>
@@ -66,7 +127,7 @@ Since Mini-SGLang requires Linux-specific dependencies, Windows users should use
 3. **Install Mini-SGLang in WSL2**:
    ```bash
    # Inside WSL2 terminal
-   git clone https://github.com/sgl-project/mini-sglang.git
+   git clone https://github.com/summerxixi/eva_mini-sglang.git
    cd mini-sglang && uv venv --python=3.12 && source .venv/bin/activate
    uv pip install -e .
    ```
