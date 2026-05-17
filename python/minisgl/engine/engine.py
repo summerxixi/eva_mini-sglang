@@ -79,6 +79,24 @@ class Engine:
             dtype=self.dtype,
         )
 
+        # ======================= CPU swap for KV cache ========================
+        self.cpu_swap = None
+        if config.kv_swap_cpu_pages > 0:
+            from minisgl.kvcache.cpu_swap import CpuSwapManager
+
+            self.cpu_swap = CpuSwapManager(
+                capacity_pages=config.kv_swap_cpu_pages,
+                kv_cache=self.kv_cache,
+                dtype=self.dtype,
+            )
+            # Estimate per-page size in bytes
+            k0 = self.kv_cache.k_cache(0)
+            page_bytes = k0[0].numel() * k0[0].element_size() * 2 * config.model_config.num_layers
+            swap_mb = config.kv_swap_cpu_pages * page_bytes / (1024 * 1024)
+            logger.info_rank0(
+                f"CPU swap enabled: {config.kv_swap_cpu_pages} pages ({swap_mb:.0f} MB)"
+            )
+
         # ======================= Page table initialization ========================
         # NOTE: 1. aligned to 128 bytes; 2. store raw locations instead of pages
         self.max_seq_len = min(config.max_seq_len, num_tokens)

@@ -209,6 +209,13 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--kv-swap-cpu-pages",
+        type=int,
+        default=ServerArgs.kv_swap_cpu_pages,
+        help="Number of KV cache pages to allocate on CPU for swap. 0 = disabled.",
+    )
+
+    parser.add_argument(
         "--model-source",
         type=str,
         default="huggingface",

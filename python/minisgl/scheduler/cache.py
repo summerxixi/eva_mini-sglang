@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 from minisgl.core import Req
@@ -9,11 +9,20 @@ from minisgl.kvcache import BaseCacheHandle, MatchResult, create_prefix_cache
 from minisgl.utils import div_ceil
 
 if TYPE_CHECKING:
+    from minisgl.kvcache.cpu_swap import CpuSwapManager
     from .utils import PendingReq
 
 
 class CacheManager:
-    def __init__(self, num_pages: int, page_size: int, page_table: torch.Tensor, type: str):
+    def __init__(
+        self,
+        num_pages: int,
+        page_size: int,
+        page_table: torch.Tensor,
+        type: str,
+        cpu_swap: Optional[CpuSwapManager] = None,
+        swap_out_cb=None,
+    ):
         # The `_free_slots` follows a page-aligned manner. For example, if page_size = 2,
         # the `_free_slots` may look like [0, 2, 4, 6, ...], and each slot represents a page.
         device = page_table.device
@@ -23,6 +32,12 @@ class CacheManager:
         self.num_pages = num_pages
         self.page_table = page_table
         self.page_size = page_size
+        self.cpu_swap = cpu_swap
+        # swap_out_cb: callable(needed_pages) -> int
+        # 当 _allocate 连 prefix_cache.evict 后都凑不够页时调用。
+        # 回调应该 swap out 一些 decode 请求来释放 GPU 页，
+        # 返回实际释放的页数。为 None 表示不支持抢占。
+        self._swap_out_cb = swap_out_cb
 
     def match_req(self, req: PendingReq) -> MatchResult:
         input_len = req.input_len
@@ -51,6 +66,42 @@ class CacheManager:
         if needed_pages > 0:
             allocated = self._page_to_token(self._allocate(needed_pages))
             _write_page_table(self.page_table, allocated, allocation_info, self.page_size)
+
+    def ensure_pages_on_gpu(self, reqs: List[Req]) -> None:
+        """Before forward pass, restore any swapped-out pages needed by *reqs*.
+
+        This handles the case where a prefix cache hit returns page indices
+        that have been evicted from GPU and swapped to CPU.
+        """
+        if self.cpu_swap is None or self.cpu_swap.num_swapped == 0:
+            return
+
+        # Collect all unique page indices referenced by the batch
+        needed_gpu: set[int] = set()
+        for req in reqs:
+            indices = self.page_table[req.table_idx, : req.device_len]
+            for idx in indices.tolist():
+                if idx >= 0 and self.cpu_swap.is_swapped(idx):
+                    needed_gpu.add(idx)
+
+        if not needed_gpu:
+            return
+
+        # Allocate fresh GPU pages from the free pool
+        needed_list = list(needed_gpu)
+        fresh_pages = self._allocate(len(needed_list))
+
+        # Restore KV data from CPU swap to the fresh GPU pages
+        self.cpu_swap.restore(needed_list, fresh_pages)
+
+        # Update page table: replace old (swapped) indices with fresh ones
+        old_to_new = dict(zip(needed_list, fresh_pages.tolist()))
+        for req in reqs:
+            row = self.page_table[req.table_idx, : req.device_len]
+            for pos in range(len(row)):
+                old = int(row[pos].item())
+                if old in old_to_new:
+                    row[pos] = old_to_new[old]
 
     def cache_req(self, req: Req, *, finished: bool) -> None:
         # ==================================== valid cache region ====================================
@@ -105,9 +156,28 @@ class CacheManager:
 
     def _allocate(self, needed_pages: int) -> torch.Tensor:
         if needed_pages > (free_pages := len(self.free_slots)):
+            # Step 1: 先尝试 prefix cache evict
             evicted = self.prefix_cache.evict((needed_pages - free_pages) * self.page_size)
+            # CPU swap: 在回收 GPU 前保存被踢出页的数据
+            if self.cpu_swap is not None and len(evicted) > 0:
+                self.cpu_swap.evict(evicted)
             self.free_slots = torch.cat([self.free_slots, evicted[:: self.page_size]])
-            assert len(self.free_slots) >= needed_pages, "Eviction did not free enough space."
+
+        if needed_pages > len(self.free_slots) and self._swap_out_cb is not None:
+            # Step 2: prefix cache 不够 → 抢占正在 decode 的请求
+            deficit = needed_pages - len(self.free_slots)
+            freed = self._swap_out_cb(deficit)
+            # 回调可能释放了被锁 prefix 节点的引用，重试 evict
+            if freed > 0 and needed_pages > len(self.free_slots):
+                still_short = needed_pages - len(self.free_slots)
+                more_evicted = self.prefix_cache.evict(still_short * self.page_size)
+                if self.cpu_swap is not None and len(more_evicted) > 0:
+                    self.cpu_swap.evict(more_evicted)
+                self.free_slots = torch.cat([self.free_slots, more_evicted[:: self.page_size]])
+
+        assert len(self.free_slots) >= needed_pages, (
+            f"Cannot allocate {needed_pages} pages even after swap-out."
+        )
         allocated = self.free_slots[:needed_pages]
         self.free_slots = self.free_slots[needed_pages:]
         return allocated

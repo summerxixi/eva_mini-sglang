@@ -56,8 +56,14 @@ class Scheduler(SchedulerIOMixin):
 
         # initialize other managers
         self.table_manager = TableManager(config.max_running_req, self.engine.page_table)
+
+        # 获取 CPU swap 管理器（可能为 None）
+        cpu_swap = getattr(self.engine, 'cpu_swap', None)
+
         self.cache_manager = CacheManager(
-            self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type
+            self.engine.num_pages, config.page_size, self.engine.page_table, config.cache_type,
+            cpu_swap=cpu_swap,
+            swap_out_cb=self._swap_out_victims,  # 注册抢占回调
         )
         self.decode_manager = DecodeManager(config.page_size)
         self.prefill_manager = PrefillManager(
@@ -71,6 +77,9 @@ class Scheduler(SchedulerIOMixin):
         self.token_pool = self.table_manager.token_pool
         self.prefill_budget = config.max_extend_tokens
         # self.config = config
+
+        # 被抢占（swap out）的请求，等待 resume
+        self.swapped_reqs: Set[Req] = set()
 
         # Initialize the I/O mixin
         super().__init__(config, self.engine.tp_cpu_group)
@@ -189,10 +198,14 @@ class Scheduler(SchedulerIOMixin):
             self.prefill_manager.add_one_req(msg)
         elif isinstance(msg, AbortBackendMsg):
             logger.debug_rank0("Aborting request %d", msg.uid)
+            # 先检查正常运行的请求
             req_to_free = self.prefill_manager.abort_req(msg.uid)
             req_to_free = req_to_free or self.decode_manager.abort_req(msg.uid)
             if req_to_free is not None:
                 self._free_req_resources(req_to_free)
+            else:
+                # 可能是一个被 swap out 的请求
+                self._abort_swapped_req(msg.uid)
         else:
             logger.error(f"Unknown message type: {type(msg)}")
             raise NotImplementedError
@@ -204,6 +217,8 @@ class Scheduler(SchedulerIOMixin):
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
         self.engine.graph_runner.pad_batch(batch)
         self.cache_manager.allocate_paged(batch.reqs)
+        # Ensure any CPU-swapped pages needed by this batch are restored to GPU
+        self.cache_manager.ensure_pages_on_gpu(batch.reqs)
         batch.positions = _make_positions(batch, self.device)
         input_mapping = _make_input_tuple(batch, self.device)
         write_mapping = _make_write_tuple(batch, self.device)
@@ -222,7 +237,137 @@ class Scheduler(SchedulerIOMixin):
             self.prefill_manager.schedule_next_batch(self.prefill_budget)
             or self.decode_manager.schedule_next_batch()
         )
+        if batch is None:
+            # 没有准备好的 batch，但可能有被 swap 出去的请求需要恢复
+            self._try_resume_swapped()
+            return None
+
         return self._prepare_batch(batch) if batch else None
+
+    # ------------------------------------------------------------------
+    # 抢占 (Preemption) 相关
+    # ------------------------------------------------------------------
+
+    def _select_victim(self) -> Req | None:
+        """
+        从正在 decode 的请求中选一个受害者，用于抢占。
+
+        选择策略：当前最简单的策略——选 running_reqs 里最早加入的。
+        以后可以改成更复杂的策略（比如按优先级、按使用 token 数等）。
+
+        Returns:
+            Req 或者 None（没有可抢占的请求时）
+        """
+        decode_reqs = list(self.decode_manager.running_reqs)
+        if not decode_reqs:
+            return None
+        # 简单策略：选 table_idx 最小的（最早分配的）
+        return min(decode_reqs, key=lambda r: r.table_idx)
+
+    def _swap_out_victims(self, deficit: int) -> int:
+        """
+        把正在 decode 的请求 swap out 到 CPU，释放 GPU 页。
+
+        数据流:
+          1. 读 victim 的 page_table → 拿到所有 GPU 页号
+          2. cpu_swap.evict(页号列表)  → D2H 保存到 CPU
+          3. 对每页 pin()  → 防止 FIFO 覆盖
+          4. cache_manager._free()  → 释放 GPU 页到 free_slots
+          5. decode_manager.remove_req() → 不再调度
+          6. 加入 swapped_reqs → 等待 resume
+
+        这个函数被 cache_manager._allocate() 作为 callback 调用，
+        当 prefix_cache.evict() 释放的页还不够时触发。
+
+        Args:
+            deficit: 还需要多少页
+
+        Returns:
+            实际释放的页数（0 表示没能释放任何页）
+        """
+        cpu_swap = self.cache_manager.cpu_swap
+        if cpu_swap is None:
+            return 0
+
+        pages_freed = 0
+        while pages_freed < deficit:
+            victim = self._select_victim()
+            if victim is None:
+                break
+
+            # 读 victim 的 page_table，收集它占用的 GPU 页号
+            # page_table 存的是 token 级的页号，如 [0,0,1,1,2,2,...] (page_size=2)
+            row = self.engine.page_table[victim.table_idx, :victim.device_len]
+            unique_pages = row.unique()
+            unique_pages = unique_pages[unique_pages >= 0]  # 过滤掉无效页 (-1)
+            n_pages = len(unique_pages)
+
+            # Step 1: D2H 保存到 CPU swap
+            cpu_swap.evict(unique_pages)
+
+            # Step 2: pin 住，防止 FIFO 在 restore 前覆盖
+            for p in unique_pages.tolist():
+                cpu_swap.pin(p)
+
+            # Step 3: 释放 GPU 页到 free_slots
+            self.cache_manager._free(row)
+
+            # Step 4: 从 decode 调度中移除
+            self.decode_manager.remove_req(victim)
+            self.swapped_reqs.add(victim)
+
+            pages_freed += n_pages
+            logger.info_rank0(
+                f"[Preempt] 抢占请求 {victim.uid}，释放 {n_pages} 页"
+            )
+
+        return pages_freed
+
+    def _try_resume_swapped(self) -> None:
+        """
+        尝试恢复一个之前被 swap out 的请求。
+
+        当有 free_slots 空闲时自动调用。
+        恢复的流程:
+          1. 从 swapped_reqs 中取出一个请求
+          2. 放回 decode_manager.running_reqs
+          3. 下一次 _schedule_next_batch 会选中它
+          4. _prepare_batch → ensure_pages_on_gpu() 自动从 CPU swap 恢复
+        """
+        if not self.swapped_reqs or len(self.cache_manager.free_slots) == 0:
+            return
+
+        # 随便选一个 swapped 请求恢复
+        req = self.swapped_reqs.pop()
+        self.decode_manager.running_reqs.add(req)
+        logger.info_rank0(
+            f"[Preempt] 恢复请求 {req.uid}，等待 restore..."
+        )
+
+    def _abort_swapped_req(self, uid: int) -> bool:
+        """
+        中止一个被 swap out 的请求。
+        清理 CPU swap 里的数据和 table slot。
+
+        Returns:
+            True 如果找到了并中止了该请求
+        """
+        for req in self.swapped_reqs:
+            if req.uid == uid:
+                self.swapped_reqs.discard(req)
+                # 清理该请求的 CPU swap 条目
+                cpu_swap = self.cache_manager.cpu_swap
+                if cpu_swap is not None:
+                    row = self.engine.page_table[req.table_idx, :req.device_len]
+                    for idx in row.tolist():
+                        if idx >= 0 and cpu_swap.is_swapped(idx):
+                            cpu_swap.unpin(idx)  # 允许 FIFO 覆盖
+                self.table_manager.free(req.table_idx)
+                logger.info_rank0(
+                    f"[Preempt] 中止 swapped 请求 {uid}"
+                )
+                return True
+        return False
 
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
         batch, sample_args, input_mapping, output_mapping = forward_input

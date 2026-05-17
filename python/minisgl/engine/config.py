@@ -28,6 +28,7 @@ class EngineConfig:
     use_dummy_weight: bool = False
     use_pynccl: bool = True
     enable_int8: bool = False
+    kv_swap_cpu_pages: int = 0  # 0 = disabled; number of KV cache pages to allocate on CPU
     max_seq_len_override: int | None = None
     num_page_override: int | None = None  # if not None, will override the number of pages
 
